@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 import Testing
 import BranchlineCore
 @testable import Branchline
@@ -64,7 +63,7 @@ extension GitRepositoryTests {
 
         @MainActor
         @Test(arguments: [true, false])
-        func completedBatchRemainsDismissibleWhileFinalRefreshIsBlocked(dismiss: Bool) async throws {
+        func completedFetchResultsAllowDismissalOrAnotherFetch(dismiss: Bool) async throws {
             let fixture = try CompletionFixture()
             defer { fixture.cleanUp() }
             let repository = try fixture.makeRepository()
@@ -79,24 +78,15 @@ extension GitRepositoryTests {
             let store = BranchlineStore(arguments: [], catalogStore: catalog)
             #expect(await waitUntil { !store.commits.isEmpty && !store.isLoadingHistory })
             await store.refreshAllStatuses()
-            let marker = fixture.root.appendingPathComponent("refresh-pid")
-            let helper = fixture.root.appendingPathComponent("blocked-fsmonitor")
-            try Data("#!/bin/sh\necho $$ > '\(marker.path)'\nexec /bin/sleep 120\n".utf8).write(to: helper)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
-            try fixture.git(["config", "core.fsmonitor", helper.path], at: unrelated)
-            var helperPID: pid_t?
+            #expect(store.repositoryStatuses[unrelated.path]?.changedFiles == 0)
+            try Data("untracked\n".utf8).write(to: unrelated.appendingPathComponent("untracked.txt"))
             defer {
                 store.dismissOperationResults()
                 store.cancelOperation()
-                if let helperPID { kill(helperPID, SIGKILL) }
             }
 
             store.perform(.fetch)
-            try #require(await waitUntil { FileManager.default.fileExists(atPath: marker.path) })
-            let rawPID = try String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            helperPID = Int32(rawPID)
-            _ = try #require(helperPID)
-            #expect(!store.isOperationRunning)
+            try #require(await waitUntil { !store.isOperationRunning })
             #expect(store.operationTask == nil)
             #expect(store.operationResults.allSatisfy { $0.isFinished })
             #expect(store.showsOperationResults)
@@ -104,17 +94,13 @@ extension GitRepositoryTests {
             if dismiss {
                 store.dismissOperationResults()
                 #expect(!store.showsOperationResults)
-            } else {
-                store.perform(.fetch)
-                #expect(store.isOperationRunning)
             }
-            try fixture.git(["config", "--unset", "core.fsmonitor"], at: unrelated)
-            let pid = try #require(helperPID)
-            #expect(await waitUntil { kill(pid, 0) == -1 })
-            if dismiss { store.perform(.fetch) }
+            store.perform(.fetch)
+            #expect(store.isOperationRunning)
             #expect(await waitUntil { !store.isOperationRunning })
             #expect(store.operationProgress[repository.path] == "Done")
             #expect(store.operationErrors.isEmpty)
+            #expect(await waitUntil { store.repositoryStatuses[unrelated.path]?.changedFiles == 1 })
             #expect(store.statusErrors[unrelated.path] == nil)
             #expect(store.showsOperationResults)
         }

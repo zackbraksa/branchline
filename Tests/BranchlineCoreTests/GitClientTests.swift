@@ -391,5 +391,24 @@ extension GitRepositoryTests {
             let status = try await client.status(repository)
             #expect(status.changedFiles == 2)
         }
+
+        @Test func statusAndPendingChangesDoNotRewriteIndex() async throws {
+            let root = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            try git(["init", "-b", "main"], at: root)
+            try write("tracked\n", to: "tracked.txt", in: root)
+            try commit("base", in: root)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)],
+                                                  ofItemAtPath: root.appendingPathComponent("tracked.txt").path)
+            try write("untracked\n", to: "untracked.txt", in: root)
+            let index = root.appendingPathComponent(".git/index")
+            let original = try Data(contentsOf: index)
+
+            let client = GitClient()
+            let repository = Repository(path: root.path)
+            #expect(try await client.status(repository).changedFiles == 1)
+            #expect(try await client.pendingChanges(repository).files.map(\.path) == ["untracked.txt"])
+            #expect(try Data(contentsOf: index) == original)
+        }
     }
 }

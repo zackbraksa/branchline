@@ -111,8 +111,13 @@ public actor GitClient {
 
     public init() {}
 
+    private func readIndex(_ arguments: [String], at path: String) async throws -> GitOutput {
+        // Repository configuration can point fsmonitor at an executable. Keep the override local to the read.
+        try await run(["--no-optional-locks", "-c", "core.fsmonitor=false"] + arguments, at: path)
+    }
+
     public func pendingChanges(_ repo: Repository) async throws -> PendingChanges {
-        let output = try await run(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"], at: repo.path)
+        let output = try await readIndex(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"], at: repo.path)
         let records = output.stdout.split(separator: 0, omittingEmptySubsequences: true)
         var files: [PendingFile] = []
         var index = 0
@@ -142,7 +147,7 @@ public actor GitClient {
             files.append(PendingFile(path: path, oldPath: oldPath, indexStatus: String(xy.prefix(1)), worktreeStatus: String(xy.suffix(1)), unavailableReason: reason))
         }
         let head = try await run(["rev-parse", "--verify", "HEAD"], at: repo.path, allowFailure: true)
-        let staged = try await run(["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"], at: repo.path)
+        let staged = try await readIndex(["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"], at: repo.path)
         var hash = SHA256()
         hash.update(data: output.stdout)
         hash.update(data: head.stdout)
@@ -194,7 +199,7 @@ public actor GitClient {
                     try FileManager.default.copyItem(at: source, to: target)
                 }
             }
-            let patch = try await run(["--literal-pathspecs", "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--"] + allPaths, at: repo.path)
+            let patch = try await readIndex(["--literal-pathspecs", "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--"] + allPaths, at: repo.path)
             try patch.stdout.write(to: backup.appendingPathComponent("Staged changes.patch"))
             let note = "Repository: \(repo.path)\nFiles contains your working copies before discarding. Staged changes.patch preserves the staged changes relative to HEAD.\nSelected paths:\n" + allPaths.joined(separator: "\n")
             try Data(note.utf8).write(to: backup.appendingPathComponent("Recovery.txt"))
@@ -244,7 +249,7 @@ public actor GitClient {
     }
 
     public func status(_ repo: Repository) async throws -> RepositoryStatus {
-        let output = try await run(["status", "--porcelain=v2", "-z", "--branch", "--ignore-submodules=none", "--untracked-files=all"], at: repo.path)
+        let output = try await readIndex(["status", "--porcelain=v2", "-z", "--branch", "--ignore-submodules=none", "--untracked-files=all"], at: repo.path)
         let pieces = output.stdout.split(separator: 0, omittingEmptySubsequences: false)
         var branch: String?
         var upstream: String?
@@ -368,7 +373,7 @@ public actor GitClient {
         } else {
             args = ["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", "--find-renames", "--find-copies", commit.id]
         }
-        let data = try await run(args, at: repo.path).stdout
+        let data = try await readIndex(args, at: repo.path).stdout
         let fields = data.split(separator: 0, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
         var result: [CommitFile] = []
         var index = 0
@@ -954,7 +959,7 @@ public actor GitClient {
     }
 
     private func hasDirtySubmodule(_ repo: Repository) async throws -> Bool {
-        let output = try await run(["status", "--porcelain=v2", "-z", "--branch", "--ignore-submodules=none", "--untracked-files=all"], at: repo.path)
+        let output = try await readIndex(["status", "--porcelain=v2", "-z", "--branch", "--ignore-submodules=none", "--untracked-files=all"], at: repo.path)
         for record in output.stdout.split(separator: 0, omittingEmptySubsequences: true) {
             guard let text = String(data: Data(record), encoding: .utf8),
                   text.hasPrefix("1 ") || text.hasPrefix("2 ") else { continue }
