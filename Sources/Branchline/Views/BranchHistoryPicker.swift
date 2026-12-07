@@ -16,10 +16,15 @@ struct BranchHistoryPicker: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSPopUpButton {
         let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.cell?.lineBreakMode = .byTruncatingMiddle
         button.setAccessibilityLabel("History filter")
         button.target = context.coordinator
         button.action = #selector(Coordinator.selectBranch(_:))
         return button
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        CGSize(width: 150, height: nsView.intrinsicContentSize.height)
     }
 
     func updateNSView(_ button: NSPopUpButton, context: Context) {

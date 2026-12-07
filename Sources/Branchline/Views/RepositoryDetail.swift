@@ -68,7 +68,6 @@ struct RepositoryDetail: View {
                     Text("History filter").accessibilityHidden(true)
                     BranchHistoryPicker(options: branchOptions, selectedBranch: store.branchFilter, onSelect: store.setBranch)
                 }
-                .frame(maxWidth: 220)
                 Toggle("Remotes", isOn: Binding(get: { store.includeRemotes }, set: { _ in store.toggleRemoteHistory() }))
                     .toggleStyle(.checkbox)
                 Spacer()
