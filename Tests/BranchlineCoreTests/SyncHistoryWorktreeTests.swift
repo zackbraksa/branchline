@@ -33,6 +33,24 @@ extension GitRepositoryTests {
             return root
         }
 
+        @Test func searchOnlyReturnsCommitsThatHistoryCanShow() async throws {
+            let root = try fixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            try Data("a\n".utf8).write(to: root.appendingPathComponent("file"))
+            try git(["add", "file"], at: root)
+            try git(["commit", "-m", "needle committed"], at: root)
+            try Data("b\n".utf8).write(to: root.appendingPathComponent("file"))
+            try git(["stash", "push", "-m", "needle stashed"], at: root)
+            try git(["notes", "add", "-m", "needle note"], at: root)
+            try git(["switch", "--detach"], at: root)
+            try git(["commit", "--allow-empty", "-m", "needle detached"], at: root)
+            let found = try await GitClient().search(Repository(path: root.path), query: "needle")
+            #expect(Set(found.map(\.subject)) == ["needle committed", "needle detached"])
+            let empty = root.appendingPathComponent("empty")
+            try git(["init", empty.path], at: root)
+            #expect(try await GitClient().search(Repository(path: empty.path), query: "needle").isEmpty)
+        }
+
         @Test func scopedHistoryAndSearchUseConfiguredUpstream() async throws {
             let root = try fixture()
             defer { try? FileManager.default.removeItem(at: root) }

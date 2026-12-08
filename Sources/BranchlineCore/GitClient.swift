@@ -398,8 +398,15 @@ public actor GitClient {
 
     public func search(_ repo: Repository, query: String, scope: HistoryScope = .all) async throws -> [Commit] {
         guard !query.isEmpty else { return [] }
-        let revision = scope == .all ? "--all" : try await historyRange(repo, scope: scope)
-        let revArgs = ["rev-list", "--topo-order", revision]
+        var revArgs = ["rev-list", "--topo-order"]
+        if scope == .all {
+            // Not --all: stashes and notes are absent from history, so their results could not be opened.
+            revArgs += ["--branches", "--tags", "--remotes"]
+            let head = try await run(["rev-parse", "--verify", "HEAD"], at: repo.path, allowFailure: true)
+            if head.status == 0 { revArgs.append("HEAD") }
+        } else {
+            revArgs.append(try await historyRange(repo, scope: scope))
+        }
         let output = try await run(revArgs, at: repo.path)
         let ids = String(decoding: output.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
         let commits = try await readCommits(ids, repo: repo)
@@ -515,8 +522,13 @@ public actor GitClient {
                                                         receivePack: try await remoteCommand(upstream.remote, key: "receivepack", repo: repository),
                                                         fetchOptions: try await fetchOptions(upstream.remote, repo: repository))
             }
-            try await fetchSyncUpstreams(Array(snapshots.values), repo: first, timeout: timeout)
+            let fetch = try await fetchSyncUpstreams(Array(snapshots.values), repo: first, timeout: timeout)
+            if fetch.succeeded == 0, let message = fetch.failures.sorted(by: { $0.key < $1.key }).first?.value {
+                return repositories.map { .init(repository: $0, outcome: .failed, reason: .remoteCheckFailed, message: message) }
+            }
             fetched = true
+            let warning = fetch.failures.isEmpty ? nil : "Could not fetch \(fetch.failures.keys.sorted().joined(separator: ", "))."
+            let fetchedMessage = warning.map { "Fetched. \($0)" } ?? "Fetched"
             let duplicateTargets: Set<String>
             if let pushDestinations {
                 duplicateTargets = Set(Dictionary(grouping: pushDestinations.values, by: { $0 }).filter { $0.value.count > 1 }.keys)
@@ -528,15 +540,20 @@ public actor GitClient {
                 try Task.checkCancellation()
                 guard let snapshot = snapshots[repository.path] else {
                     if case .background(autoPull: false) = mode {
-                        results[repository.path] = .init(repository: repository, outcome: .upToDate, message: "Fetched", fetched: true)
+                        results[repository.path] = .init(repository: repository, outcome: .upToDate, message: fetchedMessage, fetched: true)
                     } else if let previous = results[repository.path] {
                         results[repository.path] = .init(repository: repository, outcome: previous.outcome,
                                                         reason: previous.reason, message: previous.message, fetched: true)
                     }
                     continue
                 }
+                if let message = fetch.failures[snapshot.upstream.remote] {
+                    results[repository.path] = .init(repository: repository, outcome: .failed,
+                                                    reason: .remoteCheckFailed, message: message)
+                    continue
+                }
                 if case .background(autoPull: false) = mode {
-                    results[repository.path] = .init(repository: repository, outcome: .upToDate, message: "Fetched", fetched: true)
+                    results[repository.path] = .init(repository: repository, outcome: .upToDate, message: fetchedMessage, fetched: true)
                     continue
                 }
                 if mode == .pushEligible, let pushDestinations,
@@ -546,8 +563,13 @@ public actor GitClient {
                     continue
                 }
                 do {
-                    results[repository.path] = try await applySync(snapshot, mode: mode,
+                    var result = try await applySync(snapshot, mode: mode,
                         ambiguousPush: duplicateTargets.contains(snapshot.pushIdentity), timeout: timeout)
+                    if let warning, result.message == nil, result.outcome == .updated || result.outcome == .upToDate {
+                        result = .init(repository: repository, outcome: result.outcome,
+                                       message: "\(result.outcome == .updated ? "Updated" : "Up to date"). \(warning)", fetched: true)
+                    }
+                    results[repository.path] = result
                 } catch is CancellationError { throw CancellationError() }
                 catch {
                     results[repository.path] = .init(repository: repository, outcome: .failed,
@@ -575,44 +597,69 @@ public actor GitClient {
         return url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    private func fetchSyncUpstreams(_ snapshots: [SyncSnapshot], repo: Repository, timeout: TimeInterval) async throws {
+    /// Fetches each remote independently, so one broken remote does not block the others.
+    private func fetchSyncUpstreams(_ snapshots: [SyncSnapshot], repo: Repository,
+                                    timeout: TimeInterval) async throws -> (succeeded: Int, failures: [String: String]) {
         let output = try await run(["remote"], at: repo.path)
         let configured = String(decoding: output.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
         let required = Dictionary(grouping: snapshots.filter { $0.upstream.remote != "." }, by: { $0.upstream.remote })
+        var succeeded = 0
+        var failures: [String: String] = [:]
         for remote in Set(configured).union(required.keys).sorted() {
             try Task.checkCancellation()
-            try await validateSyncTransport(remote, repo: repo)
-            let identity = try await remoteIdentity(remote, repo: repo, push: false)
-            var specs = try await fetchSpecs(remote, repo: repo)
-            let command = try await uploadPackCommand(remote, repo: repo)
-            let options = try await fetchOptions(remote, repo: repo)
-            for snapshot in required[remote] ?? [] {
-                try await validateSyncTransport(remote, repo: snapshot.repository)
-                guard snapshot.fetchIdentity == identity, snapshot.fetchSpecs == specs, snapshot.uploadPack == command, snapshot.fetchOptions == options else {
-                    throw GitClientError.operationUnavailable("Linked checkouts have different upstream fetch configuration.")
-                }
-            }
-            for snapshot in required[remote] ?? [] {
-                let target = snapshot.upstream
-                guard !specs.contains(where: { $0.hasPrefix("^") && refspecMatches(String($0.dropFirst()), ref: target.ref) }) else {
-                    throw GitClientError.operationUnavailable("The upstream branch is excluded by the remote's fetch configuration.")
-                }
-                let spec = "+\(target.ref):\(target.trackingRef)"
-                if !specs.contains(spec) { specs.append(spec) }
-            }
-            let uploadOption = command.isEmpty ? [] : ["--upload-pack=\(command)"]
-            _ = try await run(["fetch", "--no-prune", "--no-prune-tags"] + uploadOption + options + ["--", identity] + specs,
-                              at: repo.path, timeout: timeout)
+            do {
+                try await fetchSyncRemote(remote, snapshots: required[remote] ?? [], repo: repo, timeout: timeout)
+                succeeded += 1
+            } catch is CancellationError { throw CancellationError() }
+            catch { failures[remote] = error.localizedDescription }
         }
+        return (succeeded, failures)
     }
 
-    private func validateSyncTransport(_ remote: String, repo: Repository) async throws {
-        guard remote != "." else { return }
+    private func fetchSyncRemote(_ remote: String, snapshots: [SyncSnapshot], repo: Repository,
+                                 timeout: TimeInterval) async throws {
+        let transport = try await transportSettings(remote, repo: repo)
+        let identity = try await remoteIdentity(remote, repo: repo, push: false)
+        var specs = try await fetchSpecs(remote, repo: repo)
+        let command = try await uploadPackCommand(remote, repo: repo)
+        let options = try await fetchOptions(remote, repo: repo)
+        for snapshot in snapshots {
+            let current = try await transportSettings(remote, repo: snapshot.repository)
+            guard current == transport, snapshot.fetchIdentity == identity, snapshot.fetchSpecs == specs,
+                  snapshot.uploadPack == command, snapshot.fetchOptions == options else {
+                throw GitClientError.operationUnavailable("Linked checkouts have different upstream fetch configuration.")
+            }
+        }
+        for snapshot in snapshots {
+            let target = snapshot.upstream
+            guard !specs.contains(where: { $0.hasPrefix("^") && refspecMatches(String($0.dropFirst()), ref: target.ref) }) else {
+                throw GitClientError.operationUnavailable("The upstream branch is excluded by the remote's fetch configuration.")
+            }
+            let spec = "+\(target.ref):\(target.trackingRef)"
+            if !specs.contains(spec) { specs.append(spec) }
+        }
+        let uploadOption = command.isEmpty ? [] : ["--upload-pack=\(command)"]
+        // Proxy, helper, and partial-clone settings only apply when Git is given the remote's name.
+        let source = transport.isEmpty ? identity : remote
+        _ = try await run(["fetch", "--no-prune", "--no-prune-tags"] + uploadOption + options + ["--", source] + specs,
+                          at: repo.path, timeout: timeout)
+    }
+
+    private func transportSettings(_ remote: String, repo: Repository) async throws -> [String: String] {
+        guard remote != "." else { return [:] }
+        var settings: [String: String] = [:]
         for key in ["proxy", "proxyAuthMethod", "vcs", "promisor", "partialclonefilter"] {
             let configured = try await run(["config", "--get", "remote.\(remote).\(key)"], at: repo.path, allowFailure: true)
-            guard configured.status != 0 else {
-                throw GitClientError.operationUnavailable("Remote-specific proxy, helper, or partial-clone settings require manual synchronization.")
-            }
+            if configured.status == 0 { settings[key] = String(decoding: configured.stdout, as: UTF8.self) }
+        }
+        return settings
+    }
+
+    /// Eligible pushes go to a verified URL, which would drop proxy and helper settings.
+    private func validatePushTransport(_ remote: String, repo: Repository) async throws {
+        let settings = try await transportSettings(remote, repo: repo)
+        guard ["proxy", "proxyAuthMethod", "vcs"].allSatisfy({ settings[$0] == nil }) else {
+            throw GitClientError.operationUnavailable("Remote-specific proxy or helper settings require pushing this checkout manually.")
         }
     }
 
@@ -703,7 +750,7 @@ public actor GitClient {
             return .init(repository: repository, outcome: .upToDate, message: "Fetched", fetched: true)
         }
         try Task.checkCancellation()
-        try await validateSyncTransport(upstream.remote, repo: repository)
+        if mode == .pushEligible { try await validatePushTransport(upstream.remote, repo: repository) }
         let final = try await status(repository)
         guard final.branch == snapshot.branch, try await headOID(repository) == snapshot.head,
               let finalUpstream = try? await upstreamTarget(branch: snapshot.branch, repo: repository),
@@ -1179,9 +1226,10 @@ public actor GitClient {
                     process.currentDirectoryURL = URL(fileURLWithPath: path)
                     var environment = ProcessInfo.processInfo.environment
                     environment["GIT_TERMINAL_PROMPT"] = "0"
-                    environment["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes -oNumberOfPasswordPrompts=0"
                     environment["GIT_ASKPASS"] = "/usr/bin/false"
                     environment["SSH_ASKPASS"] = "/usr/bin/false"
+                    // Fail instead of prompting, without replacing the user's configured SSH command.
+                    environment["SSH_ASKPASS_REQUIRE"] = "force"
                     environment["GCM_INTERACTIVE"] = "Never"
                     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"] {
                         environment.removeValue(forKey: key)

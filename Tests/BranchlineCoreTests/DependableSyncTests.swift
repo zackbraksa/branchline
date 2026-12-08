@@ -303,6 +303,64 @@ extension GitRepositoryTests {
             #expect(stale.first?.reason == .checkoutChanged)
         }
 
+        @Test(arguments: [false, true])
+        func partialClonesFetchPullAndPush(autoPull: Bool) async throws {
+            let fixture = try SyncFixture(); defer { fixture.cleanUp() }
+            try fixture.git(["config", "uploadpack.allowFilter", "true"], at: fixture.remote)
+            let partial = fixture.root.appendingPathComponent("partial")
+            try fixture.git(["clone", "--filter=blob:none", "file://\(fixture.remote.path)", partial.path], at: fixture.root)
+            try fixture.git(["config", "user.name", "Test"], at: partial)
+            try fixture.git(["config", "user.email", "test@example.test"], at: partial)
+            #expect(try fixture.git(["config", "remote.origin.promisor"], at: partial) == "true")
+            try Data("updated\n".utf8).write(to: fixture.seed.appendingPathComponent("file.txt"))
+            try fixture.git(["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-am", "update"], at: fixture.seed)
+            try fixture.git(["push", "origin", "main"], at: fixture.seed)
+            let client = GitClient(), repository = Repository(path: partial.path)
+            let result = await client.synchronize([repository], mode: .background(autoPull: autoPull), timeout: 10)
+            #expect(result.first?.outcome == (autoPull ? .updated : .upToDate))
+            #expect(result.first?.fetched == true)
+            #expect(try fixture.git(["rev-parse", "origin/main"], at: partial) == fixture.git(["rev-parse", "main"], at: fixture.remote))
+            guard autoPull else { return }
+            #expect(try String(contentsOf: partial.appendingPathComponent("file.txt"), encoding: .utf8) == "updated\n")
+            try fixture.git(["commit", "--allow-empty", "-m", "outgoing"], at: partial)
+            let pushed = await client.synchronize([repository], mode: .pushEligible, timeout: 10)
+            #expect(pushed.first?.outcome == .updated)
+            #expect(try fixture.git(["rev-parse", "HEAD"], at: partial) == fixture.git(["rev-parse", "main"], at: fixture.remote))
+        }
+
+        @Test(arguments: [false, true])
+        func brokenExtraRemoteDoesNotBlockTheUpstream(autoPull: Bool) async throws {
+            let fixture = try SyncFixture(); defer { fixture.cleanUp() }
+            try fixture.git(["remote", "add", "backup", fixture.root.appendingPathComponent("missing.git").path])
+            try fixture.advanceRemote()
+            let result = await GitClient().synchronize([fixture.repository], mode: .background(autoPull: autoPull), timeout: 3)
+            #expect(result.first?.outcome == (autoPull ? .updated : .upToDate))
+            #expect(result.first?.fetched == true)
+            #expect(result.first?.message?.contains("Could not fetch backup.") == true)
+        }
+
+        @Test func brokenUpstreamRemoteStillFailsWhenAnotherRemoteWorks() async throws {
+            let fixture = try SyncFixture(); defer { fixture.cleanUp() }
+            try fixture.git(["remote", "add", "backup", fixture.remote.path])
+            try fixture.git(["remote", "set-url", "origin", fixture.root.appendingPathComponent("missing.git").path])
+            let result = await GitClient().synchronize([fixture.repository], mode: .background(autoPull: true), timeout: 3)
+            #expect(result.first?.outcome == .failed)
+            #expect(result.first?.reason == .remoteCheckFailed)
+            #expect(result.first?.fetched == false)
+        }
+
+        @Test func configuredSSHCommandIsUsedAndCannotPrompt() async throws {
+            let fixture = try SyncFixture(); defer { fixture.cleanUp() }
+            let helper = fixture.root.appendingPathComponent("ssh.sh")
+            let marker = fixture.root.appendingPathComponent("ssh-used")
+            try Data("#!/bin/sh\necho \"$SSH_ASKPASS_REQUIRE $SSH_ASKPASS\" > '\(marker.path)'\nexit 1\n".utf8).write(to: helper)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+            try fixture.git(["config", "core.sshCommand", helper.path])
+            try fixture.git(["remote", "set-url", "origin", "ssh://git@example.invalid/repo.git"])
+            await #expect(throws: GitClientError.self) { try await GitClient().perform(.fetch, on: fixture.repository) }
+            #expect(try String(contentsOf: marker, encoding: .utf8) == "force /usr/bin/false\n")
+        }
+
         @Test func bareRelativeRemotePathsAreResolvedPerCheckout() async throws {
             let fixture = try SyncFixture(); defer { fixture.cleanUp() }
             let sibling = fixture.root.appendingPathComponent("sibling")
