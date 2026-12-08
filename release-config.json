@@ -1,8 +1,8 @@
 {
   "appName": "Branchline",
   "bundleIdentifier": "xyz.braksa.apps.branchline",
-  "version": "0.1.2",
-  "build": 3,
+  "version": "0.1.3",
+  "build": 4,
   "minimumMacOS": "14.0",
   "baseURL": "https://branchline.braksa.xyz",
   "feedPath": "/updates/appcast.xml",
