@@ -81,7 +81,7 @@ extension GitRepositoryTests {
             try Data("#!/bin/sh\ntouch '\(fixture.marker(0).path)'\nwhile [ ! -e '\(fixture.gate(0).path)' ]; do sleep 0.02; done\nexec git-upload-pack \"$@\"\n".utf8).write(to: helper)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
             try fixture.git(["config", "remote.origin.uploadpack", helper.path], at: repository.url)
-            let (store, defaults, suite) = try fixture.store([repository.model])
+            let (store, defaults, suite) = try fixture.store([repository.model], trusted: try await trustedCommands(of: [repository.model]))
             defer { try? Data().write(to: fixture.gate(0)); store.stopBackgroundAutoFetch(); defaults.removePersistentDomain(forName: suite) }
             store.setAutoPullEnabled(true)
             store.startBackgroundAutoFetch()
@@ -106,7 +106,8 @@ extension GitRepositoryTests {
                 try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
                 try fixture.git(["config", "remote.origin.uploadpack", helper.path], at: repository.url)
             }
-            let (store, defaults, suite) = try fixture.store(repositories.map(\.model))
+            let (store, defaults, suite) = try fixture.store(repositories.map(\.model),
+                                                             trusted: try await trustedCommands(of: repositories.map(\.model)))
             defer {
                 for index in 0..<3 { try? Data().write(to: fixture.gate(index)) }
                 store.stopBackgroundAutoFetch()
@@ -278,11 +279,12 @@ private struct SyncStoreFixture {
         try git(["-c", "user.name=Branchline Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", message], at: url)
     }
 
-    @MainActor func store(_ repositories: [Repository]) throws -> (BranchlineStore, UserDefaults, String) {
+    @MainActor func store(_ repositories: [Repository], trusted: [String: [String]] = [:]) throws -> (BranchlineStore, UserDefaults, String) {
         let suite = "DependableSyncStoreTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         let catalog = RepositoryCatalogStore(defaults: defaults)
-        catalog.save(RepositoryCatalog(repositories: repositories, scanRoots: [], selectedRepositoryPath: repositories.first?.path))
+        catalog.save(RepositoryCatalog(repositories: repositories, scanRoots: [], selectedRepositoryPath: repositories.first?.path,
+                                       trustedRepositoryCommands: trusted))
         return (BranchlineStore(arguments: [], catalogStore: catalog, autoFetchInterval: .seconds(100)), defaults, suite)
     }
 

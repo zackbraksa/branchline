@@ -11,6 +11,8 @@ struct RepositoryCatalog: Codable {
     var autoFetchIntervalMinutes: Int
     var manualOperationConcurrency: Int
     var repositoryFetchDates: [String: Date]
+    /// Reviewed command fingerprints, keyed by each repository's shared Git directory.
+    var trustedRepositoryCommands: [String: [String]]
 
     init(
         repositories: [Repository],
@@ -18,7 +20,8 @@ struct RepositoryCatalog: Codable {
         selectedRepositoryPath: String?,
         excludedRepositoryPaths: [String] = [], autoFetchEnabled: Bool = true, autoPullEnabled: Bool = false,
         autoFetchIntervalMinutes: Int = 5, manualOperationConcurrency: Int = 3,
-        repositoryFetchDates: [String: Date] = [:]
+        repositoryFetchDates: [String: Date] = [:],
+        trustedRepositoryCommands: [String: [String]] = [:]
     ) {
         self.repositories = repositories
         self.scanRoots = scanRoots
@@ -29,12 +32,13 @@ struct RepositoryCatalog: Codable {
         self.autoFetchIntervalMinutes = autoFetchIntervalMinutes
         self.manualOperationConcurrency = manualOperationConcurrency
         self.repositoryFetchDates = repositoryFetchDates
+        self.trustedRepositoryCommands = trustedRepositoryCommands
     }
 
     static let empty = RepositoryCatalog(repositories: [], scanRoots: [], selectedRepositoryPath: nil)
 
     private enum CodingKeys: String, CodingKey {
-        case repositories, scanRoots, selectedRepositoryPath, excludedRepositoryPaths, autoFetchEnabled, autoPullEnabled, autoFetchIntervalMinutes, manualOperationConcurrency, repositoryFetchDates
+        case repositories, scanRoots, selectedRepositoryPath, excludedRepositoryPaths, autoFetchEnabled, autoPullEnabled, autoFetchIntervalMinutes, manualOperationConcurrency, repositoryFetchDates, trustedRepositoryCommands
     }
 
     init(from decoder: Decoder) throws {
@@ -48,6 +52,7 @@ struct RepositoryCatalog: Codable {
         autoFetchIntervalMinutes = (try? values.decode(Int.self, forKey: .autoFetchIntervalMinutes)) ?? 5
         manualOperationConcurrency = (try? values.decode(Int.self, forKey: .manualOperationConcurrency)) ?? 3
         repositoryFetchDates = try values.decodeIfPresent([String: Date].self, forKey: .repositoryFetchDates) ?? [:]
+        trustedRepositoryCommands = (try? values.decodeIfPresent([String: [String]].self, forKey: .trustedRepositoryCommands)) ?? [:]
     }
 }
 

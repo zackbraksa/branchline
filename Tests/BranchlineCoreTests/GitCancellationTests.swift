@@ -72,6 +72,7 @@ extension GitRepositoryTests {
             try git(["remote", "add", "origin", "ext::/bin/sh \(helper.path) \(started.path)"], at: root)
             let client = GitClient()
             let repo = try await client.validate(path: root.path)
+            try await client.trustCurrentCommands(repo)
             _ = try await client.status(repo)
             let head = try git(["rev-parse", "HEAD"], at: root)
             let index = try git(["ls-files", "--stage"], at: root)
