@@ -37,7 +37,11 @@ struct RepositoryDetail: View {
             if let message = store.globalError {
                 DismissibleErrorBanner(message: message) { store.dismissGlobalError() }
             }
-            if let message = store.selectedRepositoryPath.flatMap({ store.repositoryErrors[$0] ?? store.statusErrors[$0] }) {
+            if let review = store.selectedRepositoryPath.flatMap({ store.commandReviews[$0] }) {
+                TrustRepositoryBanner(review: review) {
+                    Task { await store.trustRepository(at: review.repositoryPath) }
+                }
+            } else if let message = store.selectedRepositoryPath.flatMap({ store.repositoryErrors[$0] ?? store.statusErrors[$0] }) {
                 ErrorBanner(message: message)
             }
             if let repository = store.selectedRepository,
@@ -170,6 +174,29 @@ private struct ErrorBanner: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .background(.orange.opacity(0.13))
+    }
+}
+
+private struct TrustRepositoryBanner: View {
+    let review: RepositoryCommandReview
+    let trust: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Git is paused for this repository").font(.callout.weight(.semibold))
+                Text("Its own settings can run these programs when Git reads or syncs it. Trust it only if you know where it came from.")
+                    .font(.callout)
+                ForEach(review.commands, id: \.self) { command in
+                    Text(command).font(.system(.caption, design: .monospaced)).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Trust Repository", action: trust)
+        }
+        .padding(10)
+        .background(.orange.opacity(0.13))
     }
 }
 

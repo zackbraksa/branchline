@@ -143,6 +143,7 @@ extension GitRepositoryTests {
             try git(["config", "filter.reject.required", "true"], at: root)
             try Data("precious work\n".utf8).write(to: root.appendingPathComponent("tracked.txt"))
             let client = GitClient(), repo = Repository(path: root.path)
+            try await client.trustCurrentCommands(repo)
             let snapshot = try await client.pendingChanges(repo)
             do {
                 _ = try await client.discardChanges(repo, snapshot: snapshot, paths: ["tracked.txt"])

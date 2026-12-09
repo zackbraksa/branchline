@@ -168,7 +168,8 @@ extension GitRepositoryTests {
             try Data("#!/bin/sh\n/usr/bin/python3 -c 'import time; print(time.time())' >> '\(starts.path)'\nexec git-upload-pack \"$@\"\n".utf8).write(to: script)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
             try fixture.git(["config", "remote.origin.uploadpack", script.path], at: repository.url)
-            let (store, defaults, suite) = try fixture.makeStore(repository, interval: .seconds(1))
+            let trusted = try await trustedCommands(of: [repository.model])
+            let (store, defaults, suite) = try fixture.makeStore(repository, interval: .seconds(1), trusted: trusted)
             defer { store.stopBackgroundAutoFetch(); defaults.removePersistentDomain(forName: suite) }
             func fetchStarts() -> [TimeInterval] {
                 (try? String(contentsOf: starts, encoding: .utf8))?.split(separator: "\n").compactMap { Double($0) } ?? []
@@ -205,7 +206,7 @@ extension GitRepositoryTests {
             try Data("#!/bin/sh\ntouch '\(marker.path)'\nwhile [ ! -e '\(gate.path)' ]; do sleep 0.05; done\nexec git-upload-pack \"$@\"\n".utf8).write(to: script)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
             try fixture.git(["config", "remote.origin.uploadpack", script.path], at: repository.url)
-            let (store, defaults, suite) = try fixture.makeStore(repository)
+            let (store, defaults, suite) = try fixture.makeStore(repository, trusted: try await trustedCommands(of: [repository.model]))
             defer { try? Data().write(to: gate); store.stopBackgroundAutoFetch(); defaults.removePersistentDomain(forName: suite) }
             store.startBackgroundAutoFetch()
             #expect(await waitUntil { FileManager.default.fileExists(atPath: marker.path) })
@@ -255,11 +256,12 @@ extension GitRepositoryTests {
             try Data("#!/bin/sh\ntouch '\(marker.path)'\nexec sleep 30\n".utf8).write(to: helper)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
             try fixture.git(["config", "remote.origin.uploadpack", helper.path], at: repository.url)
-            let (store, defaults, suite) = try fixture.makeStore(repository)
+            let (store, defaults, suite) = try fixture.makeStore(repository, trusted: try await trustedCommands(of: [repository.model]))
             defer { store.stopBackgroundAutoFetch(); defaults.removePersistentDomain(forName: suite) }
             store.startBackgroundAutoFetch()
             #expect(await waitUntil { FileManager.default.fileExists(atPath: marker.path) })
-            try fixture.git(["config", "remote.origin.uploadpack", "git-upload-pack"], at: repository.url)
+            // Back to Git's default upload command, which needs no trust.
+            try fixture.git(["config", "--unset", "remote.origin.uploadpack"], at: repository.url)
             store.perform(.fetch)
             #expect(await waitUntil(timeout: .seconds(10)) { !store.isOperationRunning })
             #expect(store.operationProgress[repository.path] == "Done")
@@ -289,7 +291,8 @@ extension GitRepositoryTests {
             let defaults = try #require(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let catalog = RepositoryCatalogStore(defaults: defaults)
-            catalog.save(RepositoryCatalog(repositories: models, scanRoots: [], selectedRepositoryPath: models[0].path))
+            catalog.save(RepositoryCatalog(repositories: models, scanRoots: [], selectedRepositoryPath: models[0].path,
+                                           trustedRepositoryCommands: try await trustedCommands(of: models)))
             let store = BranchlineStore(arguments: [], catalogStore: catalog)
             store.setManualOperationConcurrency(2)
             store.performBatch(.fetch)
@@ -419,12 +422,14 @@ private struct CompletionFixture {
     }
 
     @MainActor
-    func makeStore(_ repository: CompletionRepository, interval: Duration = .milliseconds(100)) throws -> (BranchlineStore, UserDefaults, String) {
+    func makeStore(_ repository: CompletionRepository, interval: Duration = .milliseconds(100),
+                   trusted: [String: [String]] = [:]) throws -> (BranchlineStore, UserDefaults, String) {
         let suite = "OperationCompletionTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         let model = Repository(path: repository.path)
         let catalog = RepositoryCatalogStore(defaults: defaults)
-        catalog.save(RepositoryCatalog(repositories: [model], scanRoots: [], selectedRepositoryPath: model.path))
+        catalog.save(RepositoryCatalog(repositories: [model], scanRoots: [], selectedRepositoryPath: model.path,
+                                       trustedRepositoryCommands: trusted))
         return (BranchlineStore(arguments: [], catalogStore: catalog, autoFetchInterval: interval), defaults, suite)
     }
 

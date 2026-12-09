@@ -47,6 +47,9 @@ final class BranchlineStore {
     private(set) var repositoryStatuses: [String: RepositoryStatus] = [:]
     private(set) var repositoryErrors: [String: String] = [:]
     private(set) var statusErrors: [String: String] = [:]
+    /// Repositories whose own settings can run programs, keyed by checkout path, until someone trusts them.
+    private(set) var commandReviews: [String: RepositoryCommandReview] = [:]
+    private var trustedRepositoryCommands: [String: Set<String>]
     private(set) var commits: [Commit] = []
     private(set) var refs: [GitRef] = []
     private(set) var hasMoreHistory = false
@@ -94,7 +97,7 @@ final class BranchlineStore {
     private var startupScanTask: Task<Void, Never>?
     private let autoFetchIntervalOverride: Duration?
 
-    private let client = GitClient()
+    private let client: GitClient
     private let catalogStore: RepositoryCatalogStore
     private var historyLimit = 500
     private var selectionGeneration = 0
@@ -119,6 +122,9 @@ final class BranchlineStore {
         self.catalogStore = catalogStore
         self.autoFetchIntervalOverride = autoFetchInterval
         let catalog = catalogStore.load()
+        let trusted = catalog.trustedRepositoryCommands.mapValues(Set.init)
+        trustedRepositoryCommands = trusted
+        client = GitClient(trustedCommands: trusted)
         autoFetchEnabled = catalog.autoFetchEnabled
         autoPullEnabled = catalog.autoPullEnabled
         autoFetchIntervalMinutes = Self.allowedAutoFetchIntervals.contains(catalog.autoFetchIntervalMinutes) ? catalog.autoFetchIntervalMinutes : 5
@@ -285,7 +291,7 @@ final class BranchlineStore {
         cancelAutoFetch()
         for path in removedPaths {
             excludedRepositoryPaths.insert(canonicalPath(path))
-            repositoryStatuses[path] = nil; repositoryErrors[path] = nil; statusErrors[path] = nil
+            repositoryStatuses[path] = nil; repositoryErrors[path] = nil; statusErrors[path] = nil; commandReviews[path] = nil
             backgroundFetchErrors[path] = nil; backgroundSyncMessages[path] = nil; repositoryFetchDates[path] = nil; transientPaths.remove(path)
         }
         repositories.removeAll { removedPaths.contains($0.path) }
@@ -321,6 +327,31 @@ final class BranchlineStore {
                 await refreshWorktreeGroups()
                 await loadRepository(moved)
             } catch { globalError = readable(error) }
+        }
+    }
+
+    /// Trusts exactly the commands that were shown for this checkout, then loads it.
+    func trustRepository(at path: String) async {
+        guard let review = commandReviews[path] else { return }
+        trustedRepositoryCommands = await client.trust(review)
+        persist()
+        for (otherPath, other) in commandReviews
+        where other.commonDirectory == review.commonDirectory && other.fingerprint == review.fingerprint {
+            commandReviews[otherPath] = nil
+            statusErrors[otherPath] = nil
+            repositoryErrors[otherPath] = nil
+            worktreeErrors[otherPath] = nil
+        }
+        await refreshWorktreeGroups()
+        if let repository = selectableRepositories.first(where: { $0.path == path }) {
+            await refreshStatus(repository)
+            await loadHistory(reset: true, repository: repository)
+        }
+    }
+
+    private func recordCommandReview(_ error: Error, for path: String) {
+        if case GitClientError.untrustedRepository(let review) = error {
+            commandReviews[path] = review
         }
     }
 
@@ -933,11 +964,13 @@ final class BranchlineStore {
             guard selectableRepositories.contains(where: { $0.path == repository.path }) || repositories.contains(where: { $0.path == repository.path }) else { return }
             repositoryStatuses[repository.path] = status
             statusErrors[repository.path] = nil
+            commandReviews[repository.path] = nil
         } catch {
             guard !Task.isCancelled else { return }
             refreshSelectableRepositories()
             guard selectableRepositories.contains(where: { $0.path == repository.path }) || repositories.contains(where: { $0.path == repository.path }) else { return }
             statusErrors[repository.path] = readable(error)
+            recordCommandReview(error, for: repository.path)
         }
     }
 
@@ -965,6 +998,7 @@ final class BranchlineStore {
         } catch {
             guard !Task.isCancelled, generation == historyGeneration else { return }
             repositoryErrors[repository.path] = readable(error)
+            recordCommandReview(error, for: repository.path)
             if reset { commits = []; refs = []; hasMoreHistory = false; selectedCommitID = nil }
         }
     }
@@ -1093,6 +1127,7 @@ final class BranchlineStore {
                 groups.append(SidebarRepositoryGroup(root: root, worktrees: trees))
             } catch {
                 errors[root.path] = readable(error)
+                recordCommandReview(error, for: root.path)
                 groups.append(SidebarRepositoryGroup(root: root, worktrees: []))
             }
         }
@@ -1129,7 +1164,8 @@ final class BranchlineStore {
             autoPullEnabled: autoPullEnabled,
             autoFetchIntervalMinutes: autoFetchIntervalMinutes,
             manualOperationConcurrency: manualOperationConcurrency,
-            repositoryFetchDates: repositoryFetchDates.filter { savedPaths.contains($0.key) }
+            repositoryFetchDates: repositoryFetchDates.filter { savedPaths.contains($0.key) },
+            trustedRepositoryCommands: trustedRepositoryCommands.mapValues { $0.sorted() }
         ))
     }
 

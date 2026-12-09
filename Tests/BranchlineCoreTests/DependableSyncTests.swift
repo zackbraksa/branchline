@@ -161,7 +161,9 @@ extension GitRepositoryTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
             try fixture.git(["config", "remote.origin.uploadpack", helper.path])
             let remoteHead = try fixture.git(["rev-parse", "main"], at: fixture.remote)
-            let result = await GitClient().synchronize([fixture.repository], mode: .background(autoPull: true), timeout: 3)
+            let client = GitClient()
+            try await client.trustCurrentCommands(fixture.repository)
+            let result = await client.synchronize([fixture.repository], mode: .background(autoPull: true), timeout: 3)
             #expect(result.first?.reason == .checkoutChanged)
             #expect(try fixture.git(["rev-parse", "HEAD"]) != remoteHead)
         }
@@ -233,7 +235,10 @@ extension GitRepositoryTests {
             try fixture.git(["config", "remote.origin.tagOpt", "--no-tags"])
             try fixture.git(["tag", "new-tag"], at: fixture.seed)
             try fixture.git(["push", "origin", "refs/tags/new-tag"], at: fixture.seed)
-            let result = await GitClient().synchronize([fixture.repository, Repository(path: sibling.path)], mode: .background(autoPull: false), timeout: 3)
+            let client = GitClient()
+            try await client.trustCurrentCommands(fixture.repository)
+            try await client.trustCurrentCommands(Repository(path: sibling.path))
+            let result = await client.synchronize([fixture.repository, Repository(path: sibling.path)], mode: .background(autoPull: false), timeout: 3)
             #expect(result.count == 2 && result.allSatisfy(\.fetched))
             #expect(try String(contentsOf: count, encoding: .utf8).split(whereSeparator: \.isNewline).count == 1)
             #expect(try fixture.git(["tag", "--list"]).isEmpty)
@@ -247,6 +252,7 @@ extension GitRepositoryTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
             try fixture.git(["config", "remote.origin.uploadpack", helper.path])
             let client = GitClient()
+            try await client.trustCurrentCommands(fixture.repository)
             let first = Task { await client.synchronize([fixture.repository], mode: .background(autoPull: false), timeout: 3) }
             for _ in 0..<200 {
                 if FileManager.default.fileExists(atPath: marker.path) { break }
@@ -274,6 +280,7 @@ extension GitRepositoryTests {
             try fixture.git(["config", "remote.origin.receivepack", helper.path])
             try fixture.git(["config", "remote.origin.proxy", "http://127.0.0.1:1"])
             let client = GitClient()
+            try await client.trustCurrentCommands(fixture.repository)
             let blocked = await client.synchronize([fixture.repository], mode: .pushEligible, timeout: 3)
             #expect(blocked.first?.outcome == .failed)
             #expect(!FileManager.default.fileExists(atPath: marker.path))
@@ -357,7 +364,9 @@ extension GitRepositoryTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
             try fixture.git(["config", "core.sshCommand", helper.path])
             try fixture.git(["remote", "set-url", "origin", "ssh://git@example.invalid/repo.git"])
-            await #expect(throws: GitClientError.self) { try await GitClient().perform(.fetch, on: fixture.repository) }
+            let client = GitClient()
+            try await client.trustCurrentCommands(fixture.repository)
+            await #expect(throws: GitClientError.self) { try await client.perform(.fetch, on: fixture.repository) }
             #expect(try String(contentsOf: marker, encoding: .utf8) == "force /usr/bin/false\n")
         }
 

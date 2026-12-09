@@ -7,10 +7,13 @@ public enum GitClientError: Error, LocalizedError, Sendable {
     case commandFailed(arguments: [String], status: Int32, message: String)
     case invalidData(String)
     case operationUnavailable(String)
+    case untrustedRepository(RepositoryCommandReview)
 
     public var errorDescription: String? {
         switch self {
         case .invalidRepository(let path): "Not a Git repository: \(path)"
+        case .untrustedRepository(let review):
+            "Branchline has not run Git here because this repository's own settings can run programs: \(review.commands.joined(separator: ", ")). Trust the repository only if you know where it came from."
         case .commandFailed(_, let status, let message): message.isEmpty ? "Git exited with status \(status)." : message
         case .invalidData(let message), .operationUnavailable(let message): message
         }
@@ -108,8 +111,94 @@ public actor GitClient {
         let continuation: CheckedContinuation<Void, Error>
     }
     private var mutationWaiters: [String: [MutationWaiter]] = [:]
+    private var trustedCommands: [String: Set<String>]
+    private var commonDirectories: [String: String] = [:]
+    /// Read-only commands that never start filters, hooks, helpers, or other configured programs.
+    private static let inspectionCommands: Set<String> = ["rev-parse", "config", "check-ref-format"]
 
-    public init() {}
+    /// - Parameter trustedCommands: Reviewed command fingerprints, keyed by the repository's shared Git directory.
+    public init(trustedCommands: [String: Set<String>] = [:]) {
+        self.trustedCommands = trustedCommands
+    }
+
+    public var trustedCommandFingerprints: [String: Set<String>] { trustedCommands }
+
+    /// Lists the repository's own settings and hooks that make Git run other programs, without running Git on its files.
+    public func reviewCommands(_ repo: Repository) async throws -> RepositoryCommandReview {
+        try await commandReview(at: repo.path)
+    }
+
+    /// Allows Git to run the commands in this review. A later change to them needs a new review.
+    @discardableResult
+    public func trust(_ review: RepositoryCommandReview) -> [String: Set<String>] {
+        guard review.requiresTrust else { return trustedCommands }
+        trustedCommands[review.commonDirectory, default: []].insert(review.fingerprint)
+        return trustedCommands
+    }
+
+    private func requireTrust(at path: String, cancellationSensitive: Bool) async throws {
+        let review = try await commandReview(at: path, cancellationSensitive: cancellationSensitive)
+        guard review.requiresTrust, trustedCommands[review.commonDirectory]?.contains(review.fingerprint) != true else { return }
+        throw GitClientError.untrustedRepository(review)
+    }
+
+    /// Recovery steps run with `cancellationSensitive: false`, so their review must not stop for cancellation either.
+    private func commandReview(at path: String, cancellationSensitive: Bool = true) async throws -> RepositoryCommandReview {
+        let common = try await sharedDirectory(at: path, cancellationSensitive: cancellationSensitive)
+        let output = try await execute(["config", "--list", "--show-scope", "--includes", "-z"], at: path,
+                                       cancellationSensitive: cancellationSensitive)
+        var commands: [String] = []
+        var lines: [String] = []
+        var hooksPath: (value: String, repositoryScoped: Bool)?
+        let fields = output.stdout.split(separator: 0, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+        var index = 0
+        while index + 1 < fields.count {
+            let scope = fields[index]
+            let entry = fields[index + 1]
+            index += 2
+            let key = entry.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? entry
+            let value = entry.count > key.count ? String(entry.dropFirst(key.count + 1)) : ""
+            let repositoryScoped = scope == "local" || scope == "worktree"
+            if key.lowercased() == "core.hookspath" { hooksPath = (value, repositoryScoped) }
+            guard repositoryScoped, RepositoryCommandPolicy.runsCommand(key: key, value: value) else { continue }
+            commands.append("\(key) = \(value)")
+            lines.append("config\0\(key)\0\(value)")
+        }
+        // Hooks from a user-wide hooksPath belong to the user, not to this repository.
+        let hooksDirectory: String?
+        if let hooksPath {
+            if hooksPath.repositoryScoped {
+                let expanded = (hooksPath.value as NSString).expandingTildeInPath
+                hooksDirectory = expanded.hasPrefix("/") ? expanded : URL(fileURLWithPath: path).appendingPathComponent(expanded).path
+            } else { hooksDirectory = nil }
+        } else {
+            hooksDirectory = URL(fileURLWithPath: common).appendingPathComponent("hooks").path
+        }
+        if let hooksDirectory, let names = try? FileManager.default.contentsOfDirectory(atPath: hooksDirectory) {
+            for name in names.sorted() where !name.hasSuffix(".sample") && !name.hasPrefix(".") {
+                let hook = URL(fileURLWithPath: hooksDirectory).appendingPathComponent(name).path
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: hook, isDirectory: &isDirectory), !isDirectory.boolValue,
+                      FileManager.default.isExecutableFile(atPath: hook) else { continue }
+                let contents = (try? Data(contentsOf: URL(fileURLWithPath: hook))) ?? Data("unreadable".utf8)
+                commands.append("hook \(name)")
+                lines.append("hook\0\(name)\0" + SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined())
+            }
+        }
+        return RepositoryCommandReview(repositoryPath: path, commonDirectory: common, commands: commands,
+                                       fingerprint: RepositoryCommandPolicy.fingerprint(lines))
+    }
+
+    private func sharedDirectory(at path: String, cancellationSensitive: Bool) async throws -> String {
+        if let cached = commonDirectories[path] { return cached }
+        let output = try await execute(["rev-parse", "--path-format=absolute", "--git-common-dir"], at: path,
+                                       cancellationSensitive: cancellationSensitive)
+        let raw = String(decoding: output.stdout, as: UTF8.self).trimmingCharacters(in: .newlines)
+        guard raw.hasPrefix("/") else { throw GitClientError.invalidRepository(path) }
+        let common = URL(fileURLWithPath: raw).standardizedFileURL.resolvingSymlinksInPath().path
+        commonDirectories[path] = common
+        return common
+    }
 
     private func readIndex(_ arguments: [String], at path: String) async throws -> GitOutput {
         // Repository configuration can point fsmonitor at an executable. Keep the override local to the read.
@@ -1213,8 +1302,18 @@ public actor GitClient {
         return UpstreamTarget(remote: remote, ref: ref, trackingRef: tracking)
     }
 
+    /// Runs Git only after the repository's own command settings are absent or trusted.
     private func run(_ arguments: [String], at path: String, input: Data? = nil, allowFailure: Bool = false,
                      cancellationSensitive: Bool = true, timeout: TimeInterval? = nil) async throws -> GitOutput {
+        if !Self.inspectionCommands.contains(arguments.first ?? "") {
+            try await requireTrust(at: path, cancellationSensitive: cancellationSensitive)
+        }
+        return try await execute(arguments, at: path, input: input, allowFailure: allowFailure,
+                                 cancellationSensitive: cancellationSensitive, timeout: timeout)
+    }
+
+    private func execute(_ arguments: [String], at path: String, input: Data? = nil, allowFailure: Bool = false,
+                         cancellationSensitive: Bool = true, timeout: TimeInterval? = nil) async throws -> GitOutput {
         if cancellationSensitive { try Task.checkCancellation() }
         let running = RunningProcess()
         return try await withTaskCancellationHandler {
